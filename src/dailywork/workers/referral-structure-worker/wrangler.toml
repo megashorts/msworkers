@@ -1,0 +1,28 @@
+name = "referral-structure-worker"
+main = "index.ts"
+compatibility_date = "2023-01-01"
+
+# R2 버킷 바인딩
+[[r2_buckets]]
+binding = "POINTS_BUCKET"
+bucket_name = "points-system-bucket"
+
+[[r2_buckets]]
+binding = "LOGS_BUCKET"
+bucket_name = "logs-bucket"
+
+# D1 데이터베이스 바인딩
+[[d1_databases]]
+binding = "DB"
+database_name = "megashorts-db"
+database_id = "52d25396-2a61-42a8-904f-2d7956cede44"
+
+# 워커 로그 활성화 설정
+[observability]
+enabled = true
+head_sampling_rate = 1.0
+
+# 환경 변수 정의
+[vars]
+SUPABASE_URL = "https://bpvmstecehkyztiflxqr.supabase.co"
+SUPABASE_SERVICE_ROLE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImJwdm1zdGVjZWhreXp0aWZseHFyIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTczODkxMjAwNSwiZXhwIjoyMDU0NDg4MDA1fQ.zD7jfHYDSdtj6ZFVDqgzMv9MD6HEQO8_2WcMTDSFxbM"

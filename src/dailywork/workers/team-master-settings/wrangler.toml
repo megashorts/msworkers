@@ -1,0 +1,15 @@
+name = "team-master-settings"
+main = "index.ts"
+compatibility_date = "2023-01-01"
+
+# R2 버킷 바인딩
+[[r2_buckets]]
+binding = "POINTS_BUCKET"
+bucket_name = "points-system-bucket"
+
+# 환경 변수
+[vars]
+API_BASE_URL = "https://megashorts.com/api"
+LOG_WORKER_URL = "https://megashorts-logs.msdevcm.workers.dev"
+WORKER_API_KEY = "asdgasdfhasfdhsdfhsdfjhs"
+CRON_SECRET = "asdgasdfhasfdhsdfhsdfjhs"

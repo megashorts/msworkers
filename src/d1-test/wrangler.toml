@@ -1,0 +1,9 @@
+name = "megashorts-d1-test"
+main = "index.ts"
+compatibility_date = "2023-10-16"
+compatibility_flags = ["nodejs_compat"]
+
+[[ d1_databases ]]
+binding = "DB" # DB라는 이름으로 Workers 내에서 접근할 수 있습니다
+database_name = "megashorts-db"
+database_id = "52d25396-2a61-42a8-904f-2d7956cede44" # D1 데이터베이스 ID

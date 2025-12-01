@@ -1,0 +1,19 @@
+{
+  "name": "cloudflare-stream-test",
+  "version": "1.0.0",
+  "description": "클라우드플레어 스트림 GraphQL API 테스트",
+  "main": "test-graphql-api.ts",
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "test": "node --loader ts-node/esm test-graphql-api.ts",
+    "test:dev": "node --loader ts-node/esm -r dotenv/config test-graphql-api.ts"
+  },
+  "dependencies": {
+    "dotenv": "^16.0.3"
+  },
+  "devDependencies": {
+    "ts-node": "^10.9.1",
+    "typescript": "^5.0.4"
+  }
+}

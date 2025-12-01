@@ -11,9 +11,18 @@
   },
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "^0.6.4",
-    "@cloudflare/workers-types": "^4.20250204.0",
+    "@cloudflare/workers-types": "^4.20250313.0",
     "typescript": "^5.5.2",
     "vitest": "2.1.8",
-    "wrangler": "^3.107.3"
+    "wrangler": "^4.0.0"
+  },
+  "dependencies": {
+    "@prisma/client": "^6.4.1",
+    "@supabase/supabase-js": "^2.49.1",
+    "dotenv": "^16.4.7",
+    "drizzle-orm": "^0.40.0",
+    "nanoid": "^5.1.4",
+    "pg": "^8.13.3",
+    "uuid": "^11.1.0"
   }
 }

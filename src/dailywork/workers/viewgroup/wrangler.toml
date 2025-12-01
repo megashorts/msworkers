@@ -1,0 +1,56 @@
+# src/dailywork/workers/viewgroup/wrangler.toml
+name = "viewgroup"
+main = "src/dailywork/workers/viewgroup/index.ts"
+compatibility_date = "2023-10-30"
+compatibility_flags = ["nodejs_compat"]
+
+# 큐 설정 - 클라우드플레어 큐 설정
+[[queues.producers]]
+queue = "viewgroup-queue"
+binding = "VIEWGROUP_QUEUE"
+
+# max_concurrent_executions = 1 설정으로 동시 실행 제한. 같은 날짜의 데이터 여러 워커가 동시처리 방지
+[[queues.consumers]]
+queue = "viewgroup-queue"
+max_batch_size = 10
+max_batch_timeout = 5
+max_retries = 3
+max_concurrent_executions = 1
+
+# 크론 설정 (매일 자정에 실행) - UTC 15:00 = 한국 시간 00:00
+[triggers]
+crons = ["0 15 * * *"]
+
+# D1 데이터베이스 바인딩
+[[d1_databases]]
+binding = "DB"
+database_name = "megashorts-db"
+database_id = "52d25396-2a61-42a8-904f-2d7956cede44"
+
+# R2 버킷 바인딩
+[[r2_buckets]]
+binding = "POINTS_BUCKET"
+bucket_name = "points-system-bucket"
+
+[[r2_buckets]]
+binding = "LOGS_BUCKET"
+bucket_name = "logs-bucket"
+
+# 워커 로그 활성화 설정
+[observability]
+enabled = true
+head_sampling_rate = 1.0
+
+# 환경 변수 정의
+[vars]
+SUPABASE_URL = "https://bpvmstecehkyztiflxqr.supabase.co"
+
+# 포스트기록 워커 바인딩
+[[services]]
+binding = "POSTDATA_WORKER"
+service = "post-data-worker"
+
+# 영업팀 시청기록 워커 바인딩
+[[services]]
+binding = "VIEWCOUNTTEAM_WORKER"
+service = "viewcount-team-worker"

@@ -1,0 +1,45 @@
+name = "post-data-worker"
+main = "src/dailywork/workers/postdata/index.ts"
+compatibility_date = "2023-10-30"
+compatibility_flags = ["nodejs_compat"]
+
+# 큐 설정 - 클라우드플레어 큐 설정
+[[queues.producers]]
+queue = "postdata-queue"
+binding = "POSTDATA_QUEUE"
+
+[[queues.consumers]]
+queue = "postdata-queue"
+max_batch_size = 10
+max_batch_timeout = 5
+max_retries = 3
+max_concurrent_executions = 1
+
+# D1 데이터베이스 바인딩
+[[d1_databases]]
+binding = "DB"
+database_name = "megashorts-db"
+database_id = "52d25396-2a61-42a8-904f-2d7956cede44"
+
+# R2 버킷 바인딩
+[[r2_buckets]]
+binding = "POINTS_BUCKET"
+bucket_name = "points-system-bucket"
+
+[[r2_buckets]]
+binding = "LOGS_BUCKET"
+bucket_name = "logs-bucket"
+
+# 워커 로그 활성화 설정
+[observability]
+enabled = true
+head_sampling_rate = 1.0
+
+# 환경 변수 정의
+[vars]
+SUPABASE_URL = "https://bpvmstecehkyztiflxqr.supabase.co"
+
+# 영업팀 시청기록 워커 바인딩
+[[services]]
+binding = "VIEWCOUNTTEAM_WORKER"
+service = "viewcount-team-worker"
