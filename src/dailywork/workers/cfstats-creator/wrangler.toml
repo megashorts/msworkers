@@ -1,6 +1,6 @@
 # src/dailywork/workers/cfstats-creator/wrangler.toml
 name = "cfstats-creator"
-main = "src/dailywork/workers/cfstats-creator/index.ts"
+main = "index.ts"
 compatibility_date = "2025-07-01"
 compatibility_flags = ["nodejs_compat"]
 

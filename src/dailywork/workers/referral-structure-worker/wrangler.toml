@@ -25,4 +25,3 @@ head_sampling_rate = 1.0
 # 환경 변수 정의
 [vars]
 SUPABASE_URL = "https://bpvmstecehkyztiflxqr.supabase.co"
-SUPABASE_SERVICE_ROLE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImJwdm1zdGVjZWhreXp0aWZseHFyIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTczODkxMjAwNSwiZXhwIjoyMDU0NDg4MDA1fQ.zD7jfHYDSdtj6ZFVDqgzMv9MD6HEQO8_2WcMTDSFxbM"

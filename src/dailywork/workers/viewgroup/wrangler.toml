@@ -1,6 +1,6 @@
 # src/dailywork/workers/viewgroup/wrangler.toml
 name = "viewgroup"
-main = "src/dailywork/workers/viewgroup/index.ts"
+main = "index.ts"
 compatibility_date = "2023-10-30"
 compatibility_flags = ["nodejs_compat"]
 
@@ -9,13 +9,13 @@ compatibility_flags = ["nodejs_compat"]
 queue = "viewgroup-queue"
 binding = "VIEWGROUP_QUEUE"
 
-# max_concurrent_executions = 1 설정으로 동시 실행 제한. 같은 날짜의 데이터 여러 워커가 동시처리 방지
+# max_concurrency = 1 설정으로 동시 실행 제한. 같은 날짜의 데이터 여러 워커가 동시처리 방지
 [[queues.consumers]]
 queue = "viewgroup-queue"
 max_batch_size = 10
 max_batch_timeout = 5
 max_retries = 3
-max_concurrent_executions = 1
+max_concurrency = 1
 
 # 크론 설정 (매일 자정에 실행) - UTC 15:00 = 한국 시간 00:00
 [triggers]

@@ -1,8 +1,7 @@
 import { Env } from '../../shared/types';
 import { corsHeaders } from '../../shared/utils';
-import { updateTeamMasterSettings, getTeamMasterSettingsFile } from './settings';
+import { updateTeamMasterSettings, getTeamMasterSettingsFile, type MasterSettings } from './settings';
 import { sendLogToWorker } from '../../shared/log-client';
-import { MasterSettings } from '../../../agency/agency-types';
 
 export default {
   // 수동 실행 엔드포인트

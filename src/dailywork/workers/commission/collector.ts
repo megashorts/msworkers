@@ -61,6 +61,52 @@ export async function collectAndProcessCommissions(
     // 1. 주차 날짜 범위 계산
     const { startDate, endDate } = getWeekDateRange(targetDate);
     console.log(`[${executionId}] 처리 범위: ${startDate} ~ ${endDate}`);
+
+    if (!lastId) {
+      const settlementStatus = await getSettlementStatusForRange(env, startDate, endDate);
+
+      if (settlementStatus.heldCount > 0) {
+        const releasedHeldAmount = await releaseQualifiedHeldCommissions(env, executionId, startDate, endDate);
+
+        if (
+          settlementStatus.processedCount > 0 ||
+          (settlementStatus.pendingCount === 0 && settlementStatus.processingCount === 0)
+        ) {
+          return {
+            targetDate,
+            status: 'held_commissions_checked',
+            message: `보류 커미션 ${settlementStatus.heldCount}건을 확인했고, 조건 충족분 ${releasedHeldAmount} 포인트를 지급했습니다.`,
+            executionTime: Date.now() - startTime,
+            executionId,
+            payoutAmount: releasedHeldAmount
+          };
+        }
+      }
+
+      if (settlementStatus.processedCount > 0) {
+        console.warn(`[${executionId}] 이미 처리된 정산 주차 재실행 차단`, settlementStatus);
+        return {
+          targetDate,
+          status: 'already_processed',
+          message: `이미 처리된 정산 주차입니다 (${startDate} ~ ${endDate}). 중복 지급 방지를 위해 실행하지 않았습니다.`,
+          executionTime: Date.now() - startTime,
+          executionId,
+          payoutAmount: 0
+        };
+      }
+
+      if (settlementStatus.pendingCount > 0 || settlementStatus.processingCount > 0) {
+        console.warn(`[${executionId}] 미완료/처리중 커미션 배치 존재로 신규 시작 차단`, settlementStatus);
+        return {
+          targetDate,
+          status: 'pending_commissions_exist',
+          message: `미완료 또는 처리중인 커미션 배치가 남아 있습니다 (${startDate} ~ ${endDate}). 신규 시작 전 이전 실행을 이어서 완료하거나 수동 점검이 필요합니다.`,
+          executionTime: Date.now() - startTime,
+          executionId,
+          payoutAmount: 0
+        };
+      }
+    }
     
     // 2. 통합된 포인트 설정 로드
     let pointSettings: SystemPointSettings;
@@ -365,15 +411,11 @@ export async function collectAndProcessCommissions(
       
       try {
         // A. Supabase 포인트 지급
-        if (allCommissionResults.length > 0) {
-          payoutAmount = await processPayoutToSupabase(batchId, env, executionId);
-          console.log(`[${executionId}] Supabase 포인트 지급 완료: ${payoutAmount} 포인트`);
-          
-          // 포인트 지급 후 통계 테이블 업데이트
-          console.log(`[${executionId}] 포인트 지급 후 통계 업데이트 시작`);
-          await updateStatisticsAfterPayout(batchId, env, executionId);
-          console.log(`[${executionId}] 포인트 지급 후 통계 업데이트 완료`);
-        }
+        // 페이지네이션 배치마다 executionId가 달라 batchId도 달라진다.
+        // 최종 배치에서는 현재 batchId만 처리하면 이전 배치가 미지급으로 남으므로
+        // 같은 정산 기준일의 모든 미처리 배치를 지급 대상으로 삼는다.
+        payoutAmount = await processAllUnprocessedBatchesForDate(targetDate, env, executionId);
+        console.log(`[${executionId}] Supabase 포인트 지급 완료: ${payoutAmount} 포인트`);
         
         // B. 영업자 구조 통계 업데이트
         console.log(`[${executionId}] 영업자 통계 업데이트 시작`);
@@ -450,6 +492,84 @@ export async function collectAndProcessCommissions(
   }
 }
 
+async function processAllUnprocessedBatchesForDate(
+  targetDate: string,
+  env: Env,
+  executionId: string
+): Promise<number> {
+  const db = drizzle(env.DB);
+  let totalPayoutAmount = 0;
+
+  const unprocessedBatches = await db
+    .select({
+      batchId: commissionBatchTable.batchId,
+      commissionCount: sql`COUNT(*)`
+    })
+    .from(commissionBatchTable)
+    .where(
+      and(
+        eq(commissionBatchTable.processed, 0),
+        eq(commissionBatchTable.date, targetDate)
+      )
+    )
+    .groupBy(commissionBatchTable.batchId);
+
+  console.log(`[${executionId}] 미처리 배치 지급 대상: ${unprocessedBatches.length}개`);
+
+  for (const batch of unprocessedBatches) {
+    console.log(`[${executionId}] 미처리 배치 지급 시작: ${batch.batchId} (${batch.commissionCount}개 수수료)`);
+    const batchPayoutAmount = await processPayoutToSupabase(batch.batchId, env, executionId);
+    totalPayoutAmount += batchPayoutAmount;
+
+    if (batchPayoutAmount > 0) {
+      await updateStatisticsAfterPayout(batch.batchId, env, executionId);
+      console.log(`[${executionId}] 미처리 배치 지급/통계 완료: ${batch.batchId}, ${batchPayoutAmount} 포인트`);
+    }
+  }
+
+  const releasedHeldAmount = await releaseQualifiedHeldCommissions(env, executionId);
+  if (releasedHeldAmount > 0) {
+    totalPayoutAmount = fromPointCents(toPointCents(totalPayoutAmount) + toPointCents(releasedHeldAmount));
+    console.log(`[${executionId}] 보류 커미션 누적분 지급 완료: ${releasedHeldAmount} 포인트`);
+  }
+
+  return totalPayoutAmount;
+}
+
+async function getSettlementStatusForRange(
+  env: Env,
+  startDate: string,
+  endDate: string
+): Promise<{ processedCount: number; pendingCount: number; processingCount: number; heldCount: number; totalCount: number }> {
+  const db = drizzle(env.DB);
+
+  const result = await db
+    .select({
+      processedCount: sql`SUM(CASE WHEN ${commissionBatchTable.processed} = 1 THEN 1 ELSE 0 END)`,
+      pendingCount: sql`SUM(CASE WHEN ${commissionBatchTable.processed} = 0 THEN 1 ELSE 0 END)`,
+      processingCount: sql`SUM(CASE WHEN ${commissionBatchTable.processed} = 2 THEN 1 ELSE 0 END)`,
+      heldCount: sql`SUM(CASE WHEN ${commissionBatchTable.processed} = 3 THEN 1 ELSE 0 END)`,
+      totalCount: sql`COUNT(*)`
+    })
+    .from(commissionBatchTable)
+    .where(
+      and(
+        gte(commissionBatchTable.date, startDate),
+        lte(commissionBatchTable.date, endDate),
+        sql`${commissionBatchTable.commissionType} != 'SYSTEM'`
+      )
+    )
+    .get();
+
+  return {
+    processedCount: Number(result?.processedCount || 0),
+    pendingCount: Number(result?.pendingCount || 0),
+    processingCount: Number(result?.processingCount || 0),
+    heldCount: Number(result?.heldCount || 0),
+    totalCount: Number(result?.totalCount || 0)
+  };
+}
+
 /**
  * 통합된 포인트 설정 로드 및 저장 (수정됨 - viewCoinAmount 추가)
  */
@@ -524,6 +644,8 @@ async function loadAndSavePointSettings(
 
   const yearlyPrice = yearlyPackage?.price || 0;
   const weeklyYearlyPrice = yearlyPrice / 52;
+  const paymentStartAt = `${startDate}T00:00:00.000Z`;
+  const paymentEndAt = `${endDate}T23:59:59.999Z`;
   
   // 5. 활성 연간 구독자 수
   const { count: yearlySubscriptions } = await supabase
@@ -536,9 +658,11 @@ async function loadAndSavePointSettings(
   const { data: weeklyPayments } = await supabase
     .from('Payment')
     .select('amount')
+    .eq('type', 'subscription')
+    .in('status', ['success', 'confirm'])
     .eq('method', 'weekly')
-    .gte('updatedAt', startDate)
-    .lte('updatedAt', endDate);
+    .gte('updatedAt', paymentStartAt)
+    .lte('updatedAt', paymentEndAt);
   
   const weeklyPaymentAmount = weeklyPayments?.reduce((sum, payment) => sum + (payment.amount || 0), 0) || 0;
   const weeklyPaymentCount = weeklyPayments?.length || 0;
@@ -822,7 +946,8 @@ async function initializeImprovedCalculationContext(
           
           convertedSettings.network = {
             levels: convertedLevels,
-            middleManagers: settings.network?.middleManagers || []
+            middleManagers: settings.network?.middleManagers || [],
+            payoutQualification: normalizePayoutQualification(masterType, settings.network)
           };
           if (settings.binaryNetwork) {
             convertedSettings.binaryNetwork = settings.binaryNetwork;
@@ -976,7 +1101,8 @@ async function initializeCalculationContext(
             
             convertedValue.network = {
               levels: convertedLevels,
-              middleManagers: settings.network?.middleManagers || []
+              middleManagers: settings.network?.middleManagers || [],
+              payoutQualification: normalizePayoutQualification(masterType, settings.network)
             };
             if (settings.binaryNetwork) {
               convertedValue.binaryNetwork = settings.binaryNetwork;
@@ -1063,23 +1189,29 @@ async function initializeCalculationContext(
 }
 
 /**
- * 주어진 날짜가 포함된 주차의 월요일~일요일 날짜 범위 계산 (기존 함수 그대로)
+ * 주어진 날짜가 포함된 주차의 월요일~일요일 날짜 범위 계산
  */
 function getWeekDateRange(targetDate: string): { startDate: string; endDate: string } {
-  const inputDate = new Date(targetDate + 'T00:00:00+09:00');
-  const koreaTime = new Date(inputDate.toLocaleString('en-US', { timeZone: 'Asia/Seoul' }));
-  const dayOfWeek = koreaTime.getDay();
-  
+  const [year, month, day] = targetDate.split('-').map(Number);
+  if (!year || !month || !day) {
+    throw new Error(`Invalid targetDate: ${targetDate}`);
+  }
+
+  // Date-only UTC arithmetic avoids timezone conversion shifting KST dates
+  // backward by one day when formatted with toISOString().
+  const target = new Date(Date.UTC(year, month - 1, day));
+  const dayOfWeek = target.getUTCDay();
+
   const daysToMonday = dayOfWeek === 0 ? -6 : 1 - dayOfWeek;
-  const mondayDate = new Date(koreaTime);
-  mondayDate.setDate(mondayDate.getDate() + daysToMonday);
-  
+  const mondayDate = new Date(target);
+  mondayDate.setUTCDate(mondayDate.getUTCDate() + daysToMonday);
+
   const sundayDate = new Date(mondayDate);
-  sundayDate.setDate(sundayDate.getDate() + 6);
-  
+  sundayDate.setUTCDate(sundayDate.getUTCDate() + 6);
+
   const startDate = mondayDate.toISOString().split('T')[0];
   const endDate = sundayDate.toISOString().split('T')[0];
-  
+
   return { startDate, endDate };
 }
 
@@ -1252,6 +1384,339 @@ async function saveCommissionBatch(
   console.log(`[${executionId}] 수수료 저장 완료`);
 }
 
+type PayoutRow = {
+  id: string;
+  userId: string;
+  masterId: string | null;
+  commissionType: string;
+  pointByCoin: number | null;
+  pointBySubscription: number | null;
+};
+
+type AggregatedPayout = {
+  userId: string;
+  totalPoints: number;
+};
+
+function aggregateRowsByUser(rows: PayoutRow[]): Map<string, AggregatedPayout> {
+  const result = new Map<string, AggregatedPayout>();
+
+  for (const row of rows) {
+    const existing = result.get(row.userId) || { userId: row.userId, totalPoints: 0 };
+    existing.totalPoints = fromPointCents(
+      toPointCents(existing.totalPoints) +
+      toPointCents(row.pointByCoin) +
+      toPointCents(row.pointBySubscription)
+    );
+    result.set(row.userId, existing);
+  }
+
+  return result;
+}
+
+async function partitionRowsByPayoutQualification(
+  rows: PayoutRow[],
+  env: Env,
+  executionId: string
+): Promise<{ payableRows: PayoutRow[]; heldRows: PayoutRow[] }> {
+  const payableRows: PayoutRow[] = [];
+  const heldRows: PayoutRow[] = [];
+  const eligibilityCache = new Map<string, boolean>();
+
+  for (const row of rows) {
+    if (!row.masterId || row.commissionType === 'CREATOR') {
+      payableRows.push(row);
+      continue;
+    }
+
+    const cacheKey = `${row.masterId}:${row.userId}`;
+    let payable = eligibilityCache.get(cacheKey);
+
+    if (payable === undefined) {
+      payable = await isUserQualifiedForPayout(row.userId, row.masterId, env, executionId);
+      eligibilityCache.set(cacheKey, payable);
+    }
+
+    if (payable) {
+      payableRows.push(row);
+    } else {
+      heldRows.push(row);
+    }
+  }
+
+  return { payableRows, heldRows };
+}
+
+async function isUserQualifiedForPayout(
+  userId: string,
+  masterId: string,
+  env: Env,
+  executionId: string
+): Promise<boolean> {
+  const supabase = createClient(env.SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY);
+  const db = drizzle(env.DB);
+
+  const { data: settingRecord, error } = await supabase
+    .from('system_settings')
+    .select('value')
+    .eq('key', `agencySettings_${masterId}`)
+    .maybeSingle();
+
+  if (error) {
+    console.error(`[${executionId}] 지급 조건 설정 조회 실패: ${masterId}`, error);
+    return false;
+  }
+
+  const rawValue = typeof settingRecord?.value === 'string'
+    ? JSON.parse(settingRecord.value)
+    : settingRecord?.value;
+
+  const masterType = rawValue?.masterType;
+  const qualification = normalizePayoutQualification(masterType, rawValue?.settings?.network);
+
+  if (!qualification.enabled) {
+    return true;
+  }
+
+  const referral = await db
+    .select({
+      downlineUsers: referralStructureTable.downlineUsers,
+      downlineMemberCount: referralStructureTable.downlineMemberCount
+    })
+    .from(referralStructureTable)
+    .where(
+      and(
+        eq(referralStructureTable.userId, userId),
+        eq(referralStructureTable.masterId, masterId)
+      )
+    )
+    .get();
+
+  const directCount = parseDirectDownlineCount(referral?.downlineUsers);
+  const totalCount = Number(referral?.downlineMemberCount || 0);
+  const currentCount = qualification.countMode === 'total' ? totalCount : directCount;
+  const threshold = Number(qualification.memberCount || 0);
+  const qualified = currentCount >= threshold;
+
+  if (!qualified) {
+    console.log(`[${executionId}] 커미션 지급 보류: user=${userId}, master=${masterId}, 현재=${currentCount}, 필요=${threshold}`);
+  }
+
+  return qualified;
+}
+
+function parseDirectDownlineCount(value: unknown): number {
+  if (!value) return 0;
+
+  try {
+    const parsed = typeof value === 'string' ? JSON.parse(value) : value;
+    return Array.isArray(parsed) ? parsed.length : 0;
+  } catch {
+    return 0;
+  }
+}
+
+async function markRowsAsHeld(rows: PayoutRow[], env: Env, executionId: string): Promise<void> {
+  if (rows.length === 0) return;
+
+  const db = drizzle(env.DB);
+  const now = new Date().toISOString();
+  const rowIds = rows.map(row => row.id);
+
+  await db
+    .update(commissionBatchTable)
+    .set({
+      processed: 3,
+      processedAt: null,
+      updatedAt: now,
+      metadata: JSON.stringify({
+        status: 'held_until_payout_qualification',
+        heldAt: now,
+        executionId
+      })
+    })
+    .where(inArray(commissionBatchTable.id, rowIds));
+
+  console.log(`[${executionId}] 지급 조건 미충족 커미션 보류: ${rows.length}건`);
+}
+
+async function releaseQualifiedHeldCommissions(
+  env: Env,
+  executionId: string,
+  startDate?: string,
+  endDate?: string
+): Promise<number> {
+  const db = drizzle(env.DB);
+  const supabase = createClient(env.SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY);
+  const conditions = [eq(commissionBatchTable.processed, 3)];
+
+  if (startDate && endDate) {
+    conditions.push(gte(commissionBatchTable.date, startDate));
+    conditions.push(lte(commissionBatchTable.date, endDate));
+  }
+
+  const heldRows = await db
+    .select({
+      id: commissionBatchTable.id,
+      userId: commissionBatchTable.userId,
+      masterId: commissionBatchTable.masterId,
+      commissionType: commissionBatchTable.commissionType,
+      pointByCoin: commissionBatchTable.pointByCoin,
+      pointBySubscription: commissionBatchTable.pointBySubscription
+    })
+    .from(commissionBatchTable)
+    .where(and(...conditions));
+
+  if (heldRows.length === 0) {
+    return 0;
+  }
+
+  const { payableRows } = await partitionRowsByPayoutQualification(heldRows, env, executionId);
+  if (payableRows.length === 0) {
+    return 0;
+  }
+
+  const payableIds = payableRows.map(row => row.id);
+  const payableByUser = aggregateRowsByUser(payableRows);
+  const processingAt = new Date().toISOString();
+
+  await db
+    .update(commissionBatchTable)
+    .set({
+      processed: 2,
+      processedAt: processingAt,
+      updatedAt: processingAt,
+      metadata: JSON.stringify({
+        status: 'releasing_held_commission',
+        processingStartedAt: processingAt,
+        executionId
+      })
+    })
+    .where(
+      and(
+        inArray(commissionBatchTable.id, payableIds),
+        eq(commissionBatchTable.processed, 3)
+      )
+    );
+
+  let totalPayoutAmount = 0;
+  const successfulUserIds: string[] = [];
+  const failedUsers: Array<{ userId: string; error: string; points: number }> = [];
+
+  for (const payout of payableByUser.values()) {
+    if (payout.totalPoints <= 0) continue;
+
+    const payoutResult = await addPointsWithOptimisticLock(supabase, payout.userId, payout.totalPoints);
+    if (payoutResult.success) {
+      totalPayoutAmount = fromPointCents(toPointCents(totalPayoutAmount) + toPointCents(payout.totalPoints));
+      successfulUserIds.push(payout.userId);
+    } else {
+      failedUsers.push({ userId: payout.userId, error: payoutResult.error, points: payout.totalPoints });
+    }
+  }
+
+  if (successfulUserIds.length > 0) {
+    await db
+      .update(commissionBatchTable)
+      .set({
+        processed: 1,
+        processedAt: new Date().toISOString()
+      })
+      .where(
+        and(
+          inArray(commissionBatchTable.id, payableIds),
+          inArray(commissionBatchTable.userId, successfulUserIds),
+          eq(commissionBatchTable.processed, 2)
+        )
+      );
+
+    await updateReferralStructurePointsForCommissionIds(payableIds, env, executionId);
+  }
+
+  for (const failed of failedUsers) {
+    await db
+      .update(commissionBatchTable)
+      .set({
+        processed: 3,
+        processedAt: null,
+        updatedAt: new Date().toISOString(),
+        metadata: JSON.stringify({
+          status: 'held_release_failed',
+          failureReason: failed.error,
+          attemptedPoints: failed.points,
+          executionId
+        })
+      })
+      .where(
+        and(
+          inArray(commissionBatchTable.id, payableIds),
+          eq(commissionBatchTable.userId, failed.userId),
+          eq(commissionBatchTable.processed, 2)
+        )
+      );
+  }
+
+  return totalPayoutAmount;
+}
+
+async function updateReferralStructurePointsForCommissionIds(
+  commissionIds: string[],
+  env: Env,
+  executionId: string
+): Promise<void> {
+  if (commissionIds.length === 0) return;
+
+  const db = drizzle(env.DB);
+  const rows = await db
+    .select({
+      userId: commissionBatchTable.userId,
+      commissionType: commissionBatchTable.commissionType,
+      pointByCoin: commissionBatchTable.pointByCoin,
+      pointBySubscription: commissionBatchTable.pointBySubscription
+    })
+    .from(commissionBatchTable)
+    .where(
+      and(
+        inArray(commissionBatchTable.id, commissionIds),
+        eq(commissionBatchTable.processed, 1)
+      )
+    );
+
+  const directPointUpdates = new Map<string, number>();
+  const indirectPointUpdates = new Map<string, number>();
+
+  for (const row of rows) {
+    const actualPoints = fromPointCents(toPointCents(row.pointByCoin) + toPointCents(row.pointBySubscription));
+    if (actualPoints <= 0) continue;
+
+    if (row.commissionType === 'DIRECT') {
+      directPointUpdates.set(row.userId, fromPointCents(toPointCents(directPointUpdates.get(row.userId)) + toPointCents(actualPoints)));
+    } else if (row.commissionType === 'INDIRECT' || row.commissionType === 'NETWORK_LEVEL' || row.commissionType === 'MIDDLE_MANAGER') {
+      indirectPointUpdates.set(row.userId, fromPointCents(toPointCents(indirectPointUpdates.get(row.userId)) + toPointCents(actualPoints)));
+    }
+  }
+
+  for (const [userId, points] of directPointUpdates) {
+    await db.update(referralStructureTable)
+      .set({
+        getDirectPoint: sql`COALESCE(${referralStructureTable.getDirectPoint}, 0.0) + ${points}`,
+        updatedAt: new Date().toISOString()
+      })
+      .where(eq(referralStructureTable.userId, userId));
+  }
+
+  for (const [userId, points] of indirectPointUpdates) {
+    await db.update(referralStructureTable)
+      .set({
+        getDownlinePoint: sql`COALESCE(${referralStructureTable.getDownlinePoint}, 0.0) + ${points}`,
+        updatedAt: new Date().toISOString()
+      })
+      .where(eq(referralStructureTable.userId, userId));
+  }
+
+  console.log(`[${executionId}] 보류 해제 커미션 referral_structure 포인트 반영 완료: ${commissionIds.length}건`);
+}
+
 /**
  * Supabase로 실제 포인트 지급
  */
@@ -1262,77 +1727,87 @@ async function processPayoutToSupabase(
 ): Promise<number> {
   const db = drizzle(env.DB);
   const supabase = createClient(env.SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY);
-  
-  // 1. 미처리 조회 - INTEGER 0 사용
-  const pendingCommissions = await db
+
+  const pendingRows = await db
     .select({
+      id: commissionBatchTable.id,
       userId: commissionBatchTable.userId,
-      totalCoinPoints: sql`SUM(COALESCE(${commissionBatchTable.pointByCoin}, 0))`,
-      totalSubPoints: sql`SUM(COALESCE(${commissionBatchTable.pointBySubscription}, 0))`,
-      commissionCount: sql`COUNT(*)`
+      masterId: commissionBatchTable.masterId,
+      commissionType: commissionBatchTable.commissionType,
+      pointByCoin: commissionBatchTable.pointByCoin,
+      pointBySubscription: commissionBatchTable.pointBySubscription
     })
     .from(commissionBatchTable)
     .where(
       and(
         eq(commissionBatchTable.batchId, batchId),
-        eq(commissionBatchTable.processed, 0)  // ✅ 0 사용
+        eq(commissionBatchTable.processed, 0)
       )
-    )
-    .groupBy(commissionBatchTable.userId);
+    );
 
-  if (pendingCommissions.length === 0) {
+  if (pendingRows.length === 0) {
     return 0;
   }
 
-  // 2. Supabase 포인트 지급 (기존과 동일)
+  const { payableRows, heldRows } = await partitionRowsByPayoutQualification(pendingRows, env, executionId);
+
+  if (heldRows.length > 0) {
+    await markRowsAsHeld(heldRows, env, executionId);
+  }
+
+  if (payableRows.length === 0) {
+    return 0;
+  }
+
+  const payableByUser = aggregateRowsByUser(payableRows);
+
   let totalPayoutAmount = 0;
   const successfulUserIds: string[] = [];
   const failedUsers: Array<{userId: string, error: string, points: number}> = [];
   
-  for (const comm of pendingCommissions) {
-    const totalPoints = Number(comm.totalCoinPoints || 0) + Number(comm.totalSubPoints || 0);
+  for (const comm of payableByUser.values()) {
+    const totalPoints = comm.totalPoints;
     
     if (totalPoints <= 0) continue;
 
     try {
-      const { data: beforeUser, error: beforeError } = await supabase
-        .from('users')
-        .select('points')
-        .eq('id', comm.userId)
-        .single();
+      const processingAt = new Date().toISOString();
+      await db
+        .update(commissionBatchTable)
+        .set({
+          processed: 2,
+          processedAt: processingAt,
+          metadata: JSON.stringify({
+            processingStartedAt: processingAt,
+            attemptedPoints: totalPoints,
+            executionId
+          })
+        })
+        .where(
+          and(
+            eq(commissionBatchTable.batchId, batchId),
+            eq(commissionBatchTable.userId, comm.userId),
+            eq(commissionBatchTable.processed, 0)
+          )
+        );
 
-      if (beforeError) {
+      const payoutResult = await addPointsWithOptimisticLock(supabase, comm.userId as string, totalPoints);
+
+      if (!payoutResult.success) {
         failedUsers.push({
-          userId: comm.userId,
-          error: `사용자 조회 실패: ${beforeError.message}`,
+          userId: comm.userId as string,
+          error: payoutResult.error,
           points: totalPoints
         });
         continue;
       }
 
-      const beforePoints = beforeUser?.points || 0;
-      const newPoints = beforePoints + totalPoints;
-
-      const { error: updateError } = await supabase
-        .from('users')
-        .update({ points: newPoints })
-        .eq('id', comm.userId);
-        
-      if (updateError) {
-        failedUsers.push({
-          userId: comm.userId,
-          error: `포인트 업데이트 실패: ${updateError.message}`,
-          points: totalPoints
-        });
-        continue;
-      }
-
-      totalPayoutAmount += totalPoints;
-      successfulUserIds.push(comm.userId);
+      totalPayoutAmount = fromPointCents(toPointCents(totalPayoutAmount) + toPointCents(totalPoints));
+      successfulUserIds.push(comm.userId as string);
       
     } catch (error: any) {
       failedUsers.push({
-        userId: comm.userId,
+        userId: comm.userId as string,
         error: `예외 발생: ${error.message || String(error)}`,
         points: totalPoints
       });
@@ -1354,7 +1829,7 @@ async function processPayoutToSupabase(
           and(
             eq(commissionBatchTable.batchId, batchId),
             inArray(commissionBatchTable.userId, successfulUserIds),
-            eq(commissionBatchTable.processed, 0)  // ✅ INTEGER 0 사용
+            eq(commissionBatchTable.processed, 2)
           )
         );
       
@@ -1376,15 +1851,13 @@ async function processPayoutToSupabase(
               and(
                 eq(commissionBatchTable.batchId, batchId),
                 eq(commissionBatchTable.userId, userId),
-                eq(commissionBatchTable.processed, 0)  // ✅ INTEGER 0 사용
+                eq(commissionBatchTable.processed, 2)
               )
             );
         } catch (individualError: any) {
-          failedUsers.push({
-            userId,
-            error: `D1 UPDATE 실패: ${individualError.message || String(individualError)}`,
-            points: 0
-          });
+          // Supabase 지급은 이미 성공했으므로 processed=2 상태로 남겨
+          // 자동 재시도 중복 지급을 차단한다. 운영자는 processing 상태를 수동 점검해야 한다.
+          console.error(`[${executionId}] D1 processed 마감 실패 - 수동 점검 필요: ${userId}`, individualError);
         }
       }
     }
@@ -1410,7 +1883,7 @@ async function processPayoutToSupabase(
             and(
               eq(commissionBatchTable.batchId, batchId),
               eq(commissionBatchTable.userId, failed.userId),
-              eq(commissionBatchTable.processed, 0)  // ✅ INTEGER 0 사용
+              eq(commissionBatchTable.processed, 2)
             )
           );
       } catch (metaError) {
@@ -1420,6 +1893,68 @@ async function processPayoutToSupabase(
   }
 
   return totalPayoutAmount;
+}
+
+async function addPointsWithOptimisticLock(
+  supabase: any,
+  userId: string,
+  pointsToAdd: number
+): Promise<{ success: true } | { success: false; error: string }> {
+  const MAX_ATTEMPTS = 5;
+
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    const { data: beforeUser, error: beforeError } = await supabase
+      .from('users')
+      .select('points')
+      .eq('id', userId)
+      .single();
+
+    if (beforeError) {
+      return { success: false, error: `사용자 조회 실패: ${beforeError.message}` };
+    }
+
+    const beforePoints = Number(beforeUser?.points || 0);
+    const newPoints = fromPointCents(toPointCents(beforePoints) + toPointCents(pointsToAdd));
+
+    const { data: updatedRows, error: updateError } = await supabase
+      .from('users')
+      .update({ points: newPoints })
+      .eq('id', userId)
+      .eq('points', beforePoints)
+      .select('id');
+
+    if (updateError) {
+      return { success: false, error: `포인트 업데이트 실패: ${updateError.message}` };
+    }
+
+    if (updatedRows && updatedRows.length === 1) {
+      return { success: true };
+    }
+
+    await new Promise(resolve => setTimeout(resolve, 100 * attempt));
+  }
+
+  return { success: false, error: '포인트 동시 업데이트 충돌로 재시도 한도를 초과했습니다.' };
+}
+
+function toPointCents(value: unknown): number {
+  return Math.round(Number(value || 0) * 100);
+}
+
+function fromPointCents(cents: number): number {
+  return cents / 100;
+}
+
+function normalizePayoutQualification(masterType: string, networkSettings: any) {
+  const isBinary = masterType === 'BINARY_NETWORK';
+  const configured = networkSettings?.payoutQualification
+    || (isBinary ? undefined : networkSettings?.autoQualification);
+
+  return {
+    enabled: configured?.enabled ?? isBinary,
+    memberCount: Number(configured?.memberCount ?? (isBinary ? 2 : 0)),
+    countMode: configured?.countMode || 'direct'
+  };
 }
 
 /**
@@ -1719,7 +2254,9 @@ async function generateWeeklySummary(
           let teamType = 'network'; // 기본값
           if (masterType?.toUpperCase() === 'HEADQUARTERS') {
             teamType = 'headquarter';
-          } else if (masterType?.toUpperCase() === 'NETWORK' || masterType?.toUpperCase() === 'BINARY_NETWORK') {
+          } else if (masterType?.toUpperCase() === 'BINARY_NETWORK') {
+            teamType = 'binary_network';
+          } else if (masterType?.toUpperCase() === 'NETWORK') {
             teamType = 'network';
           }
           
@@ -1933,6 +2470,15 @@ async function generateWeeklySummary(
           commissionData: JSON.stringify(summary)
         }
       });
+
+    await env.POINTS_BUCKET.put(
+      `commission-summaries/weekly/${targetDate}.json`,
+      JSON.stringify({
+        source: 'commission-worker',
+        storedAt: new Date().toISOString(),
+        summary
+      })
+    );
     
     console.log(`[${executionId}] 주간 정산 요약 저장 완료`);
     

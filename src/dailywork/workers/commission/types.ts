@@ -168,6 +168,7 @@ export interface MasterSettings {
   network?: {
     levels: NetworkLevel[];
     middleManagers: MiddleManager[];
+    payoutQualification?: PayoutQualification;
   };
   
   // 바이너리 네트워크 설정
@@ -183,6 +184,12 @@ export interface MasterSettings {
   
   // 중복 매니저 분배 비율 (네트워크 전용)
   duplicateDistribution?: number[];
+}
+
+export interface PayoutQualification {
+  enabled: boolean;
+  memberCount: number;
+  countMode?: 'direct' | 'total';
 }
 
 /**
@@ -220,7 +227,7 @@ export interface WeeklyCommissionSummary {
   // 영업팀별 요약
   teamSummaries: {
     [masterId: string]: {
-      teamType: 'network' | 'headquarter';
+      teamType: 'network' | 'headquarter' | 'binary_network';
       
       creators: {
         userCount: number;
@@ -299,7 +306,7 @@ export interface WeekDateRange {
  */
 export interface CommissionProcessResult {
   targetDate: string;
-  status: 'success' | 'continue' | 'no_data' | 'error';
+  status: 'success' | 'continue' | 'no_data' | 'error' | 'already_processed' | 'pending_commissions_exist';
   message: string;
   executionTime: number;
   executionId: string;

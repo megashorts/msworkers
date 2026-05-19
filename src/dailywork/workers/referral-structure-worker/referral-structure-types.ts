@@ -26,7 +26,7 @@ export interface ReferralStructureData {
   directViews: number;           
   totalDownlineViews: number;
   getDirectPoint: number;        
-  getTotalPoint: number;       
+  getDownlinePoint: number;       
   updatedAt: string;
   createdAt: string;
 }
@@ -46,7 +46,7 @@ export interface ReferralStructureRecord {
   direct_views: number;            
   total_downline_views: number;
   get_direct_point: number;        
-  get_total_point: number;        
+  get_downline_point: number;        
   updated_at: string;
   created_at: string;
 }

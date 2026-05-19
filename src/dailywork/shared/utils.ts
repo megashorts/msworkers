@@ -13,10 +13,56 @@ export const ALLOWED_ORIGINS = [
 export const corsHeaders = (origin: string) => ({
   'Access-Control-Allow-Origin': ALLOWED_ORIGINS.includes(origin) ? origin : ALLOWED_ORIGINS[0],
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-API-Key',
   'Access-Control-Max-Age': '86400',
   'Vary': 'Origin'
 });
+
+export function getWorkerApiKey(env: Pick<Env, 'WORKER_API_KEY' | 'CRON_SECRET'>): string | undefined {
+  return env.WORKER_API_KEY || env.CRON_SECRET;
+}
+
+export function isAuthorizedWorkerRequest(
+  request: Request,
+  env: Pick<Env, 'WORKER_API_KEY' | 'CRON_SECRET'>
+): boolean {
+  const validApiKey = getWorkerApiKey(env);
+  if (!validApiKey) {
+    return false;
+  }
+
+  const authHeader = request.headers.get('Authorization');
+  const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice('Bearer '.length) : '';
+  const apiKey = request.headers.get('X-API-Key') || bearerToken;
+
+  return apiKey === validApiKey;
+}
+
+export function workerAuthHeaders(env: Pick<Env, 'WORKER_API_KEY' | 'CRON_SECRET'>): HeadersInit {
+  const apiKey = getWorkerApiKey(env);
+  if (!apiKey) {
+    return {};
+  }
+
+  return {
+    'Authorization': `Bearer ${apiKey}`,
+    'X-API-Key': apiKey
+  };
+}
+
+export function unauthorizedWorkerResponse(origin: string, message = 'Unauthorized'): Response {
+  return new Response(JSON.stringify({
+    success: false,
+    error: message,
+    timestamp: new Date().toISOString()
+  }), {
+    status: 401,
+    headers: {
+      'Content-Type': 'application/json',
+      ...corsHeaders(origin)
+    }
+  });
+}
 
 // 한국 시간 기준 어제 날짜 계산
 export const getKoreanYesterday = () => {

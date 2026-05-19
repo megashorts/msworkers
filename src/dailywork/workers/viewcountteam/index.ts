@@ -3,9 +3,10 @@
 import { Env } from '../../shared/types';
 import { saveLogDirectly } from '../../shared/log-client';
 import { collectTeamViewStats, ReadMessage, WriteMessage } from './collector';
+import { isAuthorizedWorkerRequest, unauthorizedWorkerResponse, workerAuthHeaders } from '../../shared/utils';
 import { drizzle } from 'drizzle-orm/d1';
 import { eq, sql } from 'drizzle-orm';
-import { referralStructureTable } from '../../shared/schema';
+import { groupedViewsTable, referralStructureTable } from '../../shared/schema';
 import { nanoid } from 'nanoid';
 
 /**
@@ -110,9 +111,14 @@ export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const executionId = nanoid(8);
     const url = new URL(request.url);
+    const origin = request.headers.get('Origin') || 'https://megashorts.com';
 
     try {
       if (request.method === 'POST') {
+        if (!isAuthorizedWorkerRequest(request, env)) {
+          return unauthorizedWorkerResponse(origin);
+        }
+
         const body = await request.json() as any;
         const { date, lastId, mode } = body;
 
@@ -275,13 +281,20 @@ async function handleWriteMessage(message: WriteMessage, env: Env, executionId: 
     try {
       const startTime = Date.now();
       
+      const exactStatsMap = await getExactTeamViewStats(db);
+
       // 청크 내의 모든 업데이트 처리
       for (const teamUpdate of chunk) {
+        const exactStats = exactStatsMap.get(teamUpdate.userId) || {
+          directViews: 0,
+          totalDownlineViews: 0
+        };
+
         await db
           .update(referralStructureTable)
           .set({
-            directViews: sql`${referralStructureTable.directViews} + ${teamUpdate.directViews}`,
-            totalDownlineViews: sql`${referralStructureTable.totalDownlineViews} + ${teamUpdate.totalDownlineViews}`,
+            directViews: exactStats.directViews,
+            totalDownlineViews: exactStats.totalDownlineViews,
             updatedAt: now
           })
           .where(eq(referralStructureTable.userId, teamUpdate.userId));
@@ -330,6 +343,59 @@ async function handleWriteMessage(message: WriteMessage, env: Env, executionId: 
     
     throw new Error(`WRITE 청크 처리 최종 실패 (${chunk.length}개 항목)`);
   }
+}
+
+async function getExactTeamViewStats(
+  db: ReturnType<typeof drizzle>
+): Promise<Map<string, { directViews: number; totalDownlineViews: number }>> {
+  const groupedByReferrer = await db
+    .select({
+      referrerId: groupedViewsTable.referrerId,
+      totalViews: sql`SUM(${groupedViewsTable.coinViewCount} + ${groupedViewsTable.subscriptionViewCount})`
+    })
+    .from(groupedViewsTable)
+    .where(sql`${groupedViewsTable.referrerId} IS NOT NULL`)
+    .groupBy(groupedViewsTable.referrerId);
+
+  const directViewsByUser = new Map<string, number>();
+  groupedByReferrer.forEach(row => {
+    if (row.referrerId) {
+      directViewsByUser.set(row.referrerId, Number(row.totalViews || 0));
+    }
+  });
+
+  const referralStructures = await db
+    .select({
+      userId: referralStructureTable.userId,
+      uplineChain: referralStructureTable.uplineChain
+    })
+    .from(referralStructureTable);
+
+  const result = new Map<string, { directViews: number; totalDownlineViews: number }>();
+
+  referralStructures.forEach(structure => {
+    result.set(structure.userId, {
+      directViews: directViewsByUser.get(structure.userId) || 0,
+      totalDownlineViews: 0
+    });
+  });
+
+  referralStructures.forEach(structure => {
+    const viewCount = directViewsByUser.get(structure.userId) || 0;
+    if (viewCount === 0) return;
+
+    const uplineChain = structure.uplineChain
+      .split('/')
+      .filter(id => id.length > 0);
+
+    uplineChain.forEach(uplineId => {
+      const existing = result.get(uplineId) || { directViews: 0, totalDownlineViews: 0 };
+      existing.totalDownlineViews += viewCount;
+      result.set(uplineId, existing);
+    });
+  });
+
+  return result;
 }
 
 /**
@@ -549,7 +615,8 @@ async function callNextWorker(env: Env, executionId: string, date: string): Prom
           headers: {
             'Content-Type': 'application/json',
             'User-Agent': 'ViewCountTeam-Worker',
-            'X-Triggered-By': executionId
+            'X-Triggered-By': executionId,
+            ...workerAuthHeaders(env)
           },
           body: JSON.stringify({
             targetWeek: targetWeek,
@@ -567,7 +634,8 @@ async function callNextWorker(env: Env, executionId: string, date: string): Prom
           method: 'GET',
           headers: {
             'User-Agent': 'ViewCountTeam-Worker',
-            'X-Triggered-By': executionId
+            'X-Triggered-By': executionId,
+            ...workerAuthHeaders(env)
           }
         });
         

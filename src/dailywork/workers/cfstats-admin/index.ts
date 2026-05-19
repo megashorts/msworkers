@@ -5,6 +5,7 @@ import { nanoid } from 'nanoid';
 import { aggregateLogs } from '../../shared/cfstats-lib/aggregateLogs';
 import { saveLogDirectly } from '../../shared/log-client';
 import { formatQualificationChanges, processWeeklyQualifications } from '../../shared/cfstats-lib/qualificationManager';
+import { isAuthorizedWorkerRequest, unauthorizedWorkerResponse } from '../../shared/utils';
 
 function getYMD(d: Date): string {
   return d.toISOString().slice(0, 10);
@@ -149,6 +150,19 @@ async function processStats(period: 'daily' | 'weekly' | 'monthly', utcStart: st
       top_countries = excluded.top_countries,
       request_list = excluded.request_list
   `);
+
+  await env.POINTS_BUCKET.put(
+    `cf-stats/${period}/${dateKey}.json`,
+    JSON.stringify({
+      source: 'cfstats-admin',
+      storedAt: new Date().toISOString(),
+      period,
+      date: dateKey,
+      totalMinutes: agg.totalMinutes,
+      topCountries: agg.countryStats.slice(0, 10),
+      requestList: agg.requestList
+    })
+  );
   
   return { period, date: dateKey, totalMinutes: agg.totalMinutes };
 }
@@ -340,11 +354,35 @@ async function updateCommissionDataWithQualifications(
 
 export default {
   async fetch(request: Request, env: any) {
+    const origin = request.headers.get('Origin') || 'https://megashorts.com';
+    if (!isAuthorizedWorkerRequest(request, env)) {
+      return unauthorizedWorkerResponse(origin);
+    }
+
     const url = new URL(request.url);
     const dateFromUrl = url.searchParams.get('date') || undefined;
     const queryDate = dateFromUrl || getYMD(new Date());
     const execId = nanoid();
     const results: any = { execId, queryDate };
+
+    if (url.pathname.endsWith('/stats')) {
+      const period = (url.searchParams.get('period') || 'daily') as 'daily' | 'weekly' | 'monthly';
+      const date = url.searchParams.get('date');
+
+      if (!date) {
+        return new Response(JSON.stringify({ success: false, error: 'date is required' }), {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
+      const data = await readStoredStats(period, date, env);
+
+      return new Response(JSON.stringify({ success: true, data }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
 
     const targetDate = dateFromUrl ? queryDate : getPrevDateKST(queryDate);
     
@@ -495,3 +533,51 @@ export default {
     });
   },
 };
+
+async function readStoredStats(period: 'daily' | 'weekly' | 'monthly', date: string, env: any) {
+  const r2Key = `cf-stats/${period}/${date}.json`;
+  const object = await env.POINTS_BUCKET.get(r2Key);
+
+  if (object) {
+    return await object.json();
+  }
+
+  const db = drizzle(env.DB);
+  const rows = await db.all(sql`
+    SELECT period, date, total_minutes, top_countries, request_list, commission_data
+    FROM cf_stats
+    WHERE period = ${period} AND date = ${date}
+    LIMIT 1
+  `) as Array<any>;
+  const row = rows[0];
+
+  if (!row) {
+    return {
+      source: 'empty',
+      period,
+      date,
+      totalMinutes: 0,
+      topCountries: [],
+      requestList: {}
+    };
+  }
+
+  return {
+    source: 'd1_cf_stats',
+    period: row.period,
+    date: row.date,
+    totalMinutes: Number(row.total_minutes || 0),
+    topCountries: parseJson(row.top_countries, []),
+    requestList: parseJson(row.request_list, {}),
+    commissionData: parseJson(row.commission_data, null)
+  };
+}
+
+function parseJson(value: string | null | undefined, fallback: any) {
+  if (!value) return fallback;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return fallback;
+  }
+}

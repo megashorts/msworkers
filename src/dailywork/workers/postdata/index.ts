@@ -1,7 +1,7 @@
 // src/dailywork/workers/postdata/index.ts
 
 import { Env, ScheduledEvent } from '../../shared/types';
-import { getKoreanYesterday, corsHeaders } from '../../shared/utils';
+import { getKoreanYesterday, corsHeaders, isAuthorizedWorkerRequest, unauthorizedWorkerResponse, workerAuthHeaders } from '../../shared/utils';
 import { collectPostStats, ReadMessage, WriteMessage } from './collector';
 import { saveLogDirectly } from '../../shared/log-client';
 import { nanoid } from 'nanoid';
@@ -34,6 +34,7 @@ async function processWriteChunk(
     try {
       // 각 포스트에 대해 UPSERT 처리 (있으면 업데이트, 없으면 삽입)
       for (const [postId, coinViews, subscriptionViews] of chunk) {
+        const exactStats = await getExactPostViewStats(postId, db);
         // 기존 포스트 통계 데이터가 있는지 확인
         const existingRecord = await db
           .select()
@@ -42,32 +43,24 @@ async function processWriteChunk(
           .limit(1);
         
         if (existingRecord.length > 0) {
-          // 기존 데이터가 있으면 UPDATE - 기존 값에 새로운 값을 누적
+          // 기존 데이터가 있으면 authoritative grouped_views 합계로 대체
           await db
             .update(postViewStatsTable)
             .set({
-              coinViews: sql`${postViewStatsTable.coinViews} + ${coinViews}`,
-              subscriptionViews: sql`${postViewStatsTable.subscriptionViews} + ${subscriptionViews}`,
+              uploaderId: exactStats.uploaderId,
+              coinViews: exactStats.coinViews,
+              subscriptionViews: exactStats.subscriptionViews,
               updatedAt: now // 업데이트 시간 갱신
             })
             .where(eq(postViewStatsTable.postId, postId));
         } else {
-          // 새 데이터면 INSERT - 새로운 포스트 통계 생성
-          // 업로더 ID를 가져오기 위해 그룹화된 시청 기록에서 조회
-          const groupedView = await db
-            .select({ uploaderId: groupedViewsTable.uploaderId })
-            .from(groupedViewsTable)
-            .where(eq(groupedViewsTable.postId, postId))
-            .limit(1);
-          
-          const uploaderId = groupedView[0]?.uploaderId || 'unknown';
-          
+          // 새 데이터면 INSERT - authoritative grouped_views 합계로 생성
           const newRecord: NewPostViewStat = {
             postId,
-            uploaderId,
+            uploaderId: exactStats.uploaderId,
             premiumVideo: 0, // 기본값
-            coinViews,
-            subscriptionViews,
+            coinViews: exactStats.coinViews,
+            subscriptionViews: exactStats.subscriptionViews,
             getPoints: 0, // 기본값
             updatedAt: now,
             createdAt: now
@@ -124,6 +117,28 @@ async function processWriteChunk(
     
     throw lastError;
   }
+}
+
+async function getExactPostViewStats(
+  postId: string,
+  db: ReturnType<typeof drizzle>
+): Promise<{ uploaderId: string; coinViews: number; subscriptionViews: number }> {
+  const result = await db
+    .select({
+      uploaderId: groupedViewsTable.uploaderId,
+      coinViews: sql`SUM(${groupedViewsTable.coinViewCount})`,
+      subscriptionViews: sql`SUM(${groupedViewsTable.subscriptionViewCount})`
+    })
+    .from(groupedViewsTable)
+    .where(eq(groupedViewsTable.postId, postId))
+    .groupBy(groupedViewsTable.uploaderId)
+    .limit(1);
+
+  return {
+    uploaderId: result[0]?.uploaderId || 'unknown',
+    coinViews: Number(result[0]?.coinViews || 0),
+    subscriptionViews: Number(result[0]?.subscriptionViews || 0)
+  };
 }
 
 // 실패한 청크 데이터를 R2 스토리지에 백업 저장
@@ -365,7 +380,8 @@ async function callViewcountteamWorker(
       const request = new Request('https://viewcount-team-worker.msdevcm.workers.dev/record-daily-views', {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json'
+          'Content-Type': 'application/json',
+          ...workerAuthHeaders(env)
         },
         body: JSON.stringify({ 
           date: targetDate,
@@ -445,6 +461,10 @@ export default {
 
       // 포스트 데이터 수집 엔드포인트 - viewgroup 워커나 수동 실행에서 호출
       if (url.pathname.endsWith('/record-daily-views') && request.method === 'POST') {
+        if (!isAuthorizedWorkerRequest(request, env)) {
+          return unauthorizedWorkerResponse(origin);
+        }
+
       
         console.log('[CHECK] /record-daily-views POST 요청 감지됨');
 

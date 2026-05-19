@@ -11,5 +11,3 @@ bucket_name = "points-system-bucket"
 [vars]
 API_BASE_URL = "https://megashorts.com/api"
 LOG_WORKER_URL = "https://megashorts-logs.msdevcm.workers.dev"
-WORKER_API_KEY = "asdgasdfhasfdhsdfhsdfjhs"
-CRON_SECRET = "asdgasdfhasfdhsdfhsdfjhs"

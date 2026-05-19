@@ -1,7 +1,7 @@
 // src/dailywork/workers/viewgroup index.ts
 
 import { Env, ScheduledEvent } from '../../shared/types';
-import { getKoreanYesterday, corsHeaders } from '../../shared/utils';
+import { getKoreanYesterday, corsHeaders, isAuthorizedWorkerRequest, unauthorizedWorkerResponse, workerAuthHeaders } from '../../shared/utils';
 import { collectGroupedViews } from './collector'
 import { saveLogDirectly } from '../../shared/log-client';
 import { nanoid } from 'nanoid';
@@ -111,19 +111,13 @@ async function processViewGrouping(
 
     if (ctx) {
       ctx.waitUntil(
-        // callViewcountteamWorker(readMessage.date, `${batchId}-${messageId}`, 'schedule', env).catch((error) => {
-        // callPostDataWorker(targetDate, `${context.executionId}`, context.executionType, env).catch(console.error)
-        callViewcountteamWorker(targetDate, `${context.executionId}`, context.executionType, env).catch(console.error)
+        callPostDataWorker(targetDate, `${context.executionId}`, context.executionType, env).catch(console.error)
       );
     } else {
-      // ctx 없으면 그냥 await 처리하거나 catch만
-      // await callPostDataWorker(targetDate, executionId, executionType, env);
-      await callViewcountteamWorker(targetDate, executionId, executionType, env);
-      console.log(`ctx 아닌 await로 callViewcountteamWorker 호출`);
+      await callPostDataWorker(targetDate, executionId, executionType, env);
+      console.log(`ctx 아닌 await로 callPostDataWorker 호출`);
     }
 
-    // await callPostDataWorker(targetDate, executionId, executionType, env);
-    // callPostDataWorker(targetDate, executionId, executionType, env).catch(console.error);
     console.log(`[${result.status}] ${executionType} 다음 워커 호출. 날짜: ${targetDate}`);
   }
   
@@ -149,72 +143,73 @@ async function processViewGrouping(
   };
 }
 
-// 팀카운트 워커 호출 공통 함수
-async function callViewcountteamWorker(
+// 포스트 데이터 워커 호출 공통 함수
+async function callPostDataWorker(
   targetDate: string, 
   executionId: string, 
-  executionType: 'manual' | 'schedule' | 'worker_call',
+  executionType: 'manual' | 'schedule',
   env: Env
 ) {
   try {
-    console.log(`[${executionId}] 포스트 데이터 수집 워커 완료, 팀시청기록 카운트 워커 호출 시작`);
+    console.log(`[${executionId}] 시청기록 그룹화 완료, 포스트 데이터 수집 워커 호출 시작`);
     
-    if (env.VIEWCOUNTTEAM_WORKER) {
-      const viewcountteamStartTime = Date.now();
+    if (env.POSTDATA_WORKER) {
+      const postWorkerStartTime = Date.now();
       
-      const request = new Request('https://viewcount-team-worker.msdevcm.workers.dev/record-daily-views', {
+      const request = new Request('https://post-data-worker.msdevcm.workers.dev/record-daily-views', {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json'
+          'Content-Type': 'application/json',
+          ...workerAuthHeaders(env)
         },
         body: JSON.stringify({ 
           date: targetDate,
-          // triggeredBy: executionId
+          triggeredBy: executionId,
           mode: 'start'
         })
       });
       
-      const response = await env.VIEWCOUNTTEAM_WORKER.fetch(request);
-      const workerEndTime = Date.now();
-      const workerExecutionTime = workerEndTime - viewcountteamStartTime;
+      const response = await env.POSTDATA_WORKER.fetch(request);
+      const postWorkerEndTime = Date.now();
+      const postWorkerExecutionTime = postWorkerEndTime - postWorkerStartTime;
       
       if (response.ok) {
         const postResult = await response.json();
-        console.log(`[${executionId}] 팀시청기록 카운트수집 워커 호출 성공 (${workerExecutionTime}ms):`, postResult);
+        console.log(`[${executionId}] 포스트 데이터 수집 워커 호출 성공 (${postWorkerExecutionTime}ms):`, postResult);
         
       } else {
         const errorText = await response.text();
-        console.error(`[${executionId}] 팀시청기록 카운트 수집 워커 호출 실패 (${workerExecutionTime}ms):`, errorText);
+        console.error(`[${executionId}] 포스트 데이터 수집 워커 호출 실패 (${postWorkerExecutionTime}ms):`, errorText);
         
         // 후속 워커 호출 실패 로그
-        await saveLogDirectly('error', '팀시청기록 카운트 워커 호출 실패', {
+        await saveLogDirectly('error', '포스트 데이터 워커 호출 실패', {
           executionId,
           executionType,
           date: targetDate,
-          postWorkerExecutionTimeMs: workerExecutionTime,
+          postWorkerExecutionTimeMs: postWorkerExecutionTime,
           error: errorText,
           responseStatus: response.status
-        }, env, `/api/postdata-worker/${executionType}-post-worker-error`);
+        }, env, `/api/viewgroup-worker/${executionType}-post-worker-error`);
       }
 
     } else {
       console.warn(`[${executionId}] POSTDATA_WORKER가 정의되지 않았습니다.`);
       
-      await saveLogDirectly('error', 'VIEWCOUNTTEAM_WORKER 바인딩 없음', {
+      await saveLogDirectly('error', 'POSTDATA_WORKER 바인딩 없음', {
         executionId,
         executionType,
         date: targetDate
-      }, env, `/api/postdata-worker/${executionType}-post-worker-binding-error`);
+      }, env, `/api/viewgroup-worker/${executionType}-post-worker-binding-error`);
     }
   } catch (error) {
-    console.error(`[${executionId}] 팀시청기록 카운트 워커 호출 오류:`, error);
+    console.error(`[${executionId}] 포스트 데이터 워커 호출 오류:`, error);
     
-    await saveLogDirectly('error', '팀시청기록 카운트 워커 호출 오류', {
+    await saveLogDirectly('error', '포스트 데이터 워커 호출 오류', {
       executionId,
       executionType,
       date: targetDate,
       error: error instanceof Error ? error.message : String(error)
-    }, env, `/api/postdata-worker/${executionType}-post-worker-exception`);
+    }, env, `/api/viewgroup-worker/${executionType}-post-worker-exception`);
   }
 }
 
@@ -318,6 +313,10 @@ export default {
     try {
       // 수동 실행 엔드포인트 - 시청 기록 그룹화 처리
       if (url.pathname.endsWith('/collect-daily-views') && request.method === 'POST') {
+        if (!isAuthorizedWorkerRequest(request, env)) {
+          return unauthorizedWorkerResponse(origin);
+        }
+
         try {
           // 요청 파라미터 파싱
           const requestBody = await request.json() as { date?: string, lastId?: string };
@@ -567,8 +566,7 @@ export default {
             // 포스트 데이터 워커 호출 (공통 함수 사용)
             
             ctx.waitUntil(
-              // callPostDataWorker(date, `${batchId}-${messageId}`, 'schedule', env).catch(console.error)
-              callViewcountteamWorker(date, `${batchId}-${messageId}`, 'schedule', env).catch(console.error)
+              callPostDataWorker(date, `${batchId}-${messageId}`, 'schedule', env).catch(console.error)
             );
 
             // await callPostDataWorker(date, `${batchId}-${messageId}`, 'schedule', env);
@@ -586,8 +584,7 @@ export default {
             
           } else if (result.status === 'none' || result.status === 'no_data') {
             ctx.waitUntil(
-              // callPostDataWorker(date, `${batchId}-${messageId}`, 'schedule', env).catch(console.error)
-              callViewcountteamWorker(date, `${batchId}-${messageId}`, 'schedule', env).catch(console.error)
+              callPostDataWorker(date, `${batchId}-${messageId}`, 'schedule', env).catch(console.error)
             );
             
             // await callPostDataWorker(date, `${batchId}-${messageId}`, 'schedule', env);

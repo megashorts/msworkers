@@ -1,7 +1,19 @@
 import { Env } from '../../shared/types';
-import { MasterSettings } from '../../../agency/agency-types';
 import { getApiBaseUrl, findDifferences, deepMerge } from '../../shared/utils';
 import { sendLogToWorker } from '../../shared/log-client';
+
+export type MasterType = 'HEADQUARTERS' | 'NETWORK' | 'BINARY_NETWORK';
+
+export interface MasterSettings {
+  userId: string;
+  username?: string;
+  displayName?: string;
+  email?: string;
+  masterType: MasterType;
+  settings: Record<string, unknown>;
+  createdAt?: string;
+  updatedAt?: string;
+}
 
 /**
  * 팀마스터 설정 파일 경로 생성

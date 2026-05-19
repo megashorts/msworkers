@@ -4,8 +4,8 @@ import { createClient } from '@supabase/supabase-js';
 import { Env, VideoViewQueryResult } from '../../shared/types';
 import { saveLogDirectly } from '../../shared/log-client';
 import { drizzle } from 'drizzle-orm/d1';
+import { eq, sql } from 'drizzle-orm';
 import { groupedViewsTable, NewGroupedView } from '../../shared/schema';
-import { v7 as uuidv7 } from 'uuid';
 import { nanoid } from 'nanoid';
 
 // 개발용 초기값 설정
@@ -55,6 +55,11 @@ export async function collectGroupedViews(date: string, env: Env, lastId?: strin
   const db = drizzle(env.DB);
   
   try {
+    if (!lastId) {
+      await db.delete(groupedViewsTable).where(eq(groupedViewsTable.date, date));
+      console.log(`[${executionId}] fresh start: 기존 ${date} grouped_views 삭제 완료`);
+    }
+
     // 한국 시간 기준으로 날짜 범위 설정 (해당 날짜의 00:00:00부터 23:59:59까지)
     // UTC+9 시간대 고려
     const startDate = new Date(date);
@@ -234,7 +239,7 @@ export async function collectGroupedViews(date: string, env: Env, lastId?: strin
       const dbSaveStartTime = Date.now();
       
       const d1Views: NewGroupedView[] = groupedViews.map((group) => ({
-        id: uuidv7(),
+        id: buildGroupedViewId(date, group),
         date: date,
         uploaderId: group.uploaderId,
         postId: group.postId,
@@ -292,7 +297,16 @@ export async function collectGroupedViews(date: string, env: Env, lastId?: strin
         while (retryCount < MAX_RETRIES && !success) {
           try {
             // 배치 삽입 (한 번에 여러 레코드 삽입)
-            await db.insert(groupedViewsTable).values(chunk);
+            await db.insert(groupedViewsTable)
+              .values(chunk)
+              .onConflictDoUpdate({
+                target: groupedViewsTable.id,
+                set: {
+                  coinViewCount: sql`${groupedViewsTable.coinViewCount} + excluded.coin_view_count`,
+                  subscriptionViewCount: sql`${groupedViewsTable.subscriptionViewCount} + excluded.subscription_view_count`,
+                  createdAt: sql`excluded.created_at`
+                }
+              });
             success = true;
             successfulChunks++;
             
@@ -450,6 +464,18 @@ export async function collectGroupedViews(date: string, env: Env, lastId?: strin
     
     throw error;
   }
+}
+
+function buildGroupedViewId(date: string, group: GroupedView): string {
+  const encode = (value: string | null) => encodeURIComponent(value || 'none');
+  return [
+    'grouped',
+    date,
+    encode(group.uploaderId),
+    encode(group.postId),
+    encode(group.masterId),
+    encode(group.referrerId)
+  ].join(':');
 }
 
 /**

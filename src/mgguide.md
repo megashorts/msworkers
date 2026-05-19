@@ -1,14 +1,14 @@
-# MegaShorts Manual
+# MegaShorts 매뉴얼
 ---
-## Part I. NEXT 
+## 1부. NEXT 
 넥스트의 주요 기능별 구조  
 
-### Post 관련
+### 포스트 관련
 - src/components/posts/editor/PostEditor.tsx : 포스트 작성 및 수정시의 메인 기본폼 
 - src/components/posts/editor/actions.ts : DB 쓰기/읽기, 인증, 외부 API 호출 등 권한이 필요한 무거운 로직을 서버에서만 수행
 - src/components/posts/editor/mutations.ts : React Query로 actions.ts의 submitPost() 호출. UI 상태 업데이트 및 페이지 이동 등 후처리
  
-## Part II. Worker  
+## 2부. 워커  
 
 > 1번 시청기록 그룹화 워커 - src/dailywork/workers/viewgroup/index.ts
 >

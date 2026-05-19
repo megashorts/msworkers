@@ -1,5 +1,5 @@
 name = "post-data-worker"
-main = "src/dailywork/workers/postdata/index.ts"
+main = "index.ts"
 compatibility_date = "2023-10-30"
 compatibility_flags = ["nodejs_compat"]
 
@@ -13,7 +13,7 @@ queue = "postdata-queue"
 max_batch_size = 10
 max_batch_timeout = 5
 max_retries = 3
-max_concurrent_executions = 1
+max_concurrency = 1
 
 # D1 데이터베이스 바인딩
 [[d1_databases]]

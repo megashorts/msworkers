@@ -3,6 +3,7 @@ import { ActivityLog } from "./types";
 interface Env {
   LOGS_BUCKET: R2Bucket;
   API_KEY?: string;
+  PUBLIC_LOG_WRITE_KEY?: string;
 }
 
 interface ScheduledEvent {
@@ -19,29 +20,57 @@ const ALLOWED_ORIGINS = [
 ];
 
 // CORS 헤더 설정
-const corsHeaders = (origin: string) => {
-  // 허용된 오리진인 경우에만 해당 오리진 허용
-  if (ALLOWED_ORIGINS.includes(origin)) {
-    return {
-      'Access-Control-Allow-Origin': origin,
-      'Access-Control-Allow-Methods': 'GET, POST',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-      'Access-Control-Max-Age': '86400',
-      'Access-Control-Allow-Credentials': 'true',
-      'Vary': 'Origin'
-    };
-  }
-  
-  // 기본값 (첫 번째 허용된 도메인)
+const corsHeaders = (origin: string | null) => {
+  const allowedOrigin = origin && ALLOWED_ORIGINS.includes(origin)
+    ? origin
+    : ALLOWED_ORIGINS[0];
+
   return {
-    'Access-Control-Allow-Origin': ALLOWED_ORIGINS[0],
+    'Access-Control-Allow-Origin': allowedOrigin,
     'Access-Control-Allow-Methods': 'GET, POST',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-API-Key',
     'Access-Control-Max-Age': '86400',
     'Access-Control-Allow-Credentials': 'true',
     'Vary': 'Origin'
   };
 };
+
+function isAllowedOrigin(origin: string | null): boolean {
+  return !origin || ALLOWED_ORIGINS.includes(origin);
+}
+
+function getRequestApiKey(request: Request): string {
+  return request.headers.get('X-API-Key')
+    || request.headers.get('X-Log-Write-Key')
+    || request.headers.get('Authorization')?.replace('Bearer ', '')
+    || '';
+}
+
+function isAuthorizedAdmin(request: Request, env: Env): boolean {
+  return Boolean(env.API_KEY && getRequestApiKey(request) === env.API_KEY);
+}
+
+function isAuthorizedWrite(request: Request, env: Env): boolean {
+  const apiKey = getRequestApiKey(request);
+  return Boolean(
+    (env.API_KEY && apiKey === env.API_KEY)
+    || (env.PUBLIC_LOG_WRITE_KEY && apiKey === env.PUBLIC_LOG_WRITE_KEY)
+  );
+}
+
+function unauthorizedResponse(origin: string | null, message = 'Unauthorized'): Response {
+  return new Response(JSON.stringify({
+    success: false,
+    message,
+    timestamp: new Date().toISOString()
+  }), {
+    status: 401,
+    headers: {
+      'Content-Type': 'application/json',
+      ...corsHeaders(origin)
+    }
+  });
+}
 
 // 파일 압축 함수 (JSON 문자열을 압축)
 async function compressJSON(jsonString: string): Promise<Uint8Array> {
@@ -249,7 +278,7 @@ export default {
 
   // HTTP 요청 처리
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    const origin = request.headers.get('Origin') || ALLOWED_ORIGINS[0];
+    const origin = request.headers.get('Origin');
 
     if (request.method === "OPTIONS") {
       return new Response(null, { headers: corsHeaders(origin) });
@@ -265,6 +294,18 @@ export default {
       //   });
       // }
       
+      if (!isAllowedOrigin(origin)) {
+        return unauthorizedResponse(origin, 'Origin not allowed');
+      }
+
+      if (request.method === 'POST' && !isAuthorizedWrite(request, env)) {
+        return unauthorizedResponse(origin);
+      }
+
+      if (request.method !== 'POST' && !isAuthorizedAdmin(request, env)) {
+        return unauthorizedResponse(origin);
+      }
+
       // scheduled 함수 직접 호출 처리
       if (url.pathname === '/__scheduled') {
         const dummyEvent: ScheduledEvent = {
@@ -276,39 +317,13 @@ export default {
       }
 
       if (request.method === 'POST') {
-        // 인증 확인
-        const apiKey = request.headers.get('X-API-Key') || 
-                      request.headers.get('Authorization')?.replace('Bearer ', '') || 
-                      '';
-        
-        // 환경 변수에서 API 키 가져오기
-        const validApiKey = env.API_KEY || 'default-key-for-development';
-
-        // 디버깅 로그 추가
-        console.log('Request received:', {
+        console.log('Authenticated log write request:', {
           url: request.url,
-          method: request.method,
-          headers: Object.fromEntries([...request.headers.entries()]),
-          hasApiKey: !!apiKey,
-          validApiKey: validApiKey
+          method: request.method
         });
         
-        // API 키 검증
-        // if (apiKey !== validApiKey) {
-        //   return new Response(JSON.stringify({
-        //     success: false,
-        //     message: '인증 실패: 유효하지 않은 API 키',
-        //     timestamp: new Date().toISOString()
-        //   }), {
-        //     status: 401,
-        //     headers: {
-        //       'Content-Type': 'application/json',
-        //       ...corsHeaders(origin)
-        //     }
-        //   });
-        // }
-        
-        const logs = await request.json() as ActivityLog[];
+        const body = await request.json() as ActivityLog | ActivityLog[];
+        const logs = Array.isArray(body) ? body : [body];
         
         // UTC 시간 사용 (저장 시)
         const now = new Date();
@@ -349,10 +364,11 @@ export default {
           const key = `${prefix}-${currentFile}.json`;
           
           // 기존 로그 가져오기
-          let existingLogs = [];
+          let existingLogs: ActivityLog[] = [];
           const existing = await env.LOGS_BUCKET.get(key);
           if (existing) {
-            existingLogs = JSON.parse(await existing.text());
+            const parsedLogs = JSON.parse(await existing.text());
+            existingLogs = Array.isArray(parsedLogs) ? parsedLogs : [parsedLogs];
           }
 
           // 새 로그 추가

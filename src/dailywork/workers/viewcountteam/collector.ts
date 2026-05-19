@@ -381,12 +381,19 @@ async function processWriteChunks(
     
     while (retryCount < MAX_RETRIES && !success) {
       try {
+        const exactStatsMap = await getExactTeamViewStats(db);
+
         for (const teamUpdate of chunk) {
+          const exactStats = exactStatsMap.get(teamUpdate.userId) || {
+            directViews: 0,
+            totalDownlineViews: 0
+          };
+
           await db
             .update(referralStructureTable)
             .set({
-              directViews: sql`${referralStructureTable.directViews} + ${teamUpdate.directViews}`,
-              totalDownlineViews: sql`${referralStructureTable.totalDownlineViews} + ${teamUpdate.totalDownlineViews}`,
+              directViews: exactStats.directViews,
+              totalDownlineViews: exactStats.totalDownlineViews,
               updatedAt: now
             })
             .where(eq(referralStructureTable.userId, teamUpdate.userId));
@@ -430,6 +437,59 @@ async function processWriteChunks(
   }
   
   console.log(`[${executionId}] 청크 처리 결과: 성공 ${successfulChunks}개, 실패 ${failedChunks}개`);
+}
+
+async function getExactTeamViewStats(
+  db: ReturnType<typeof drizzle>
+): Promise<Map<string, { directViews: number; totalDownlineViews: number }>> {
+  const groupedByReferrer = await db
+    .select({
+      referrerId: groupedViewsTable.referrerId,
+      totalViews: sql`SUM(${groupedViewsTable.coinViewCount} + ${groupedViewsTable.subscriptionViewCount})`
+    })
+    .from(groupedViewsTable)
+    .where(sql`${groupedViewsTable.referrerId} IS NOT NULL`)
+    .groupBy(groupedViewsTable.referrerId);
+
+  const directViewsByUser = new Map<string, number>();
+  groupedByReferrer.forEach(row => {
+    if (row.referrerId) {
+      directViewsByUser.set(row.referrerId, Number(row.totalViews || 0));
+    }
+  });
+
+  const referralStructures = await db
+    .select({
+      userId: referralStructureTable.userId,
+      uplineChain: referralStructureTable.uplineChain
+    })
+    .from(referralStructureTable);
+
+  const result = new Map<string, { directViews: number; totalDownlineViews: number }>();
+
+  referralStructures.forEach(structure => {
+    result.set(structure.userId, {
+      directViews: directViewsByUser.get(structure.userId) || 0,
+      totalDownlineViews: 0
+    });
+  });
+
+  referralStructures.forEach(structure => {
+    const viewCount = directViewsByUser.get(structure.userId) || 0;
+    if (viewCount === 0) return;
+
+    const uplineChain = structure.uplineChain
+      .split('/')
+      .filter(id => id.length > 0);
+
+    uplineChain.forEach(uplineId => {
+      const existing = result.get(uplineId) || { directViews: 0, totalDownlineViews: 0 };
+      existing.totalDownlineViews += viewCount;
+      result.set(uplineId, existing);
+    });
+  });
+
+  return result;
 }
 
 /**

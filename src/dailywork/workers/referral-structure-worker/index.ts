@@ -15,6 +15,43 @@ export default {
     }
     
     try {
+      const validApiKey = env.WORKER_API_KEY || env.CRON_SECRET;
+      const authHeader = request.headers.get('Authorization');
+      const apiKey = authHeader?.startsWith('Bearer ') ? authHeader.slice('Bearer '.length) : null;
+
+      if (!validApiKey) {
+        return new Response(
+          JSON.stringify({
+            success: false,
+            error: 'WORKER_API_KEY 또는 CRON_SECRET 환경 변수가 필요합니다',
+            timestamp: new Date().toISOString()
+          }),
+          {
+            status: 500,
+            headers: {
+              'Content-Type': 'application/json',
+              ...corsHeaders(origin)
+            }
+          }
+        );
+      }
+
+      if (apiKey !== validApiKey) {
+        return new Response(
+          JSON.stringify({
+            success: false,
+            error: 'Unauthorized',
+            timestamp: new Date().toISOString()
+          }),
+          {
+            status: 401,
+            headers: {
+              'Content-Type': 'application/json',
+              ...corsHeaders(origin)
+            }
+          }
+        );
+      }
 
       // 팀마스터별 추천인 구조 검증 엔드포인트 추가
       // if (url.pathname.endsWith('/verify-referral-structure') && request.method === 'POST') {

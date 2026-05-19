@@ -361,6 +361,7 @@ async function processWriteChunks(
     while (retryCount < MAX_RETRIES && !success) {
       try {
         for (const [postId, coinViews, subscriptionViews] of chunk) {
+          const exactStats = await getExactPostViewStats(postId, db);
           const existingRecord = await db
             .select()
             .from(postViewStatsTable)
@@ -371,26 +372,19 @@ async function processWriteChunks(
             await db
               .update(postViewStatsTable)
               .set({
-                coinViews: sql`${postViewStatsTable.coinViews} + ${coinViews}`,
-                subscriptionViews: sql`${postViewStatsTable.subscriptionViews} + ${subscriptionViews}`,
+                uploaderId: exactStats.uploaderId,
+                coinViews: exactStats.coinViews,
+                subscriptionViews: exactStats.subscriptionViews,
                 updatedAt: now
               })
               .where(eq(postViewStatsTable.postId, postId));
           } else {
-            const groupedView = await db
-              .select({ uploaderId: groupedViewsTable.uploaderId })
-              .from(groupedViewsTable)
-              .where(eq(groupedViewsTable.postId, postId))
-              .limit(1);
-            
-            const uploaderId = groupedView[0]?.uploaderId || 'unknown';
-            
             const newRecord: NewPostViewStat = {
               postId,
-              uploaderId,
+              uploaderId: exactStats.uploaderId,
               premiumVideo: 0,
-              coinViews,
-              subscriptionViews,
+              coinViews: exactStats.coinViews,
+              subscriptionViews: exactStats.subscriptionViews,
               getPoints: 0,
               updatedAt: now,
               createdAt: now
@@ -439,6 +433,28 @@ async function processWriteChunks(
   }
   
   console.log(`[${executionId}] 청크 처리 결과: 성공 ${successfulChunks}개, 실패 ${failedChunks}개`);
+}
+
+async function getExactPostViewStats(
+  postId: string,
+  db: ReturnType<typeof drizzle>
+): Promise<{ uploaderId: string; coinViews: number; subscriptionViews: number }> {
+  const result = await db
+    .select({
+      uploaderId: groupedViewsTable.uploaderId,
+      coinViews: sql`SUM(${groupedViewsTable.coinViewCount})`,
+      subscriptionViews: sql`SUM(${groupedViewsTable.subscriptionViewCount})`
+    })
+    .from(groupedViewsTable)
+    .where(eq(groupedViewsTable.postId, postId))
+    .groupBy(groupedViewsTable.uploaderId)
+    .limit(1);
+
+  return {
+    uploaderId: result[0]?.uploaderId || 'unknown',
+    coinViews: Number(result[0]?.coinViews || 0),
+    subscriptionViews: Number(result[0]?.subscriptionViews || 0)
+  };
 }
 
 /**

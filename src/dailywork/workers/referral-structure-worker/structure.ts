@@ -123,7 +123,7 @@ export class ReferralStructureManager {
     const totalDownlineViews = 0;
     const directViews = 0;
     const getDirectPoint = 0;
-    const getTotalPoint = 0;
+    const getDownlinePoint = 0;
 
     console.log(`사용자 ${user.username}의 uplineChain: ${uplineChain}`);
     console.log(`사용자 ${user.username}의 uplineDepth: ${uplineDepth}`);
@@ -134,7 +134,7 @@ export class ReferralStructureManager {
       username: user.username,
       masterId: user.teamMaster || '',
       masterUsername,
-      level: user.teamMaster === user.id ? 1 : 0,
+      level: uplineDepth + 1,
       uplineDepth,
       uplineChain,
       downlineUsers,
@@ -142,7 +142,7 @@ export class ReferralStructureManager {
       directViews,                
       totalDownlineViews,
       getDirectPoint,          
-      getTotalPoint,
+      getDownlinePoint,
       updatedAt: now,
       createdAt: now
     };
@@ -166,7 +166,7 @@ export class ReferralStructureManager {
       // totalDownlinePayments: data.totalDownlinePayments,
       totalDownlineViews: data.totalDownlineViews,
       getDirectPoint: data.getDirectPoint,
-      getTotalPoint: data.getTotalPoint,
+      getDownlinePoint: data.getDownlinePoint,
       updatedAt: data.updatedAt,
       createdAt: data.createdAt
     });
@@ -317,36 +317,56 @@ export class ReferralStructureManager {
   }
 
   // 상위 추천인 경로에서 특정 사용자 제거 (벌크 업데이트)
-  private async removeUserFromUplineChain(userId: string, masterId: string): Promise<number> {
+  private async removeUserFromUplineChain(
+    userId: string,
+    masterId: string
+  ): Promise<{ updatedRows: number; directChildren: Array<{ userId: string; username: string }> }> {
     console.log(`상위 추천인 경로에서 ${userId} 제거, 팀마스터: ${masterId}`);
     
     try {
-      // 상위 추천인 경로에서 사용자 ID 패턴 제거
-      // 예: "/user1/user2/user3/user4/" → "/user1/user2/user4/"
-      const result = await this.db.update(referralStructureTable)
-        .set({
-          // 특정 사용자를 삭제하면 앞뒤를 자동으로 연결
-          uplineChain: sql`
-            REPLACE(
-              REPLACE(upline_chain, ${sql`/${userId}`}, ${sql``}), 
-              ${sql`${userId}/`}, ${sql``}
-            )
-          `,
-          // 깊이 값 조정 (슬래시 개수로 길이 다시 계산)
-          uplineDepth: sql`
-            LENGTH(upline_chain) - LENGTH(REPLACE(upline_chain, '/', ''))
-          `,
-          updatedAt: new Date().toISOString()
-        })
+      const descendants = await this.db.select()
+        .from(referralStructureTable)
         .where(and(
           like(referralStructureTable.uplineChain, `%/${userId}/%`),
           eq(referralStructureTable.masterId, masterId)
-        ));    
-      
-      return (result.meta?.changes || 0) as number;
+        ));
+
+      let updatedRows = 0;
+      const directChildren: Array<{ userId: string; username: string }> = [];
+
+      for (const descendant of descendants) {
+        const oldUplineIds = descendant.uplineChain.split('/').filter(id => id.length > 0);
+
+        if (oldUplineIds[0] === userId) {
+          directChildren.push({
+            userId: descendant.userId,
+            username: descendant.username
+          });
+        }
+
+        const newUplineIds = oldUplineIds.filter(id => id !== userId);
+        const newUplineChain = newUplineIds.length > 0 ? `/${newUplineIds.join('/')}/` : '/';
+        const newUplineDepth = newUplineIds.length;
+
+        await this.db.update(referralStructureTable)
+          .set({
+            uplineChain: newUplineChain,
+            uplineDepth: newUplineDepth,
+            level: newUplineDepth + 1,
+            updatedAt: new Date().toISOString()
+          })
+          .where(and(
+            eq(referralStructureTable.userId, descendant.userId),
+            eq(referralStructureTable.masterId, masterId)
+          ));
+
+        updatedRows += 1;
+      }
+
+      return { updatedRows, directChildren };
     } catch (error) {
       console.error('상위 추천인 경로 업데이트 오류:', error);
-      return 0;
+      return { updatedRows: 0, directChildren: [] };
     }
   }
 
@@ -382,7 +402,7 @@ export class ReferralStructureManager {
       directViews: record.directViews ?? 0,
       totalDownlineViews: record.totalDownlineViews ?? 0,
       getDirectPoint: record.getDirectPoint ?? 0,
-      getTotalPoint: record.getTotalPoint ?? 0,
+      getDownlinePoint: record.getDownlinePoint ?? 0,
 
 
       updatedAt: record.updatedAt,
@@ -412,7 +432,7 @@ export class ReferralStructureManager {
   //     directViews: record.directViews ?? 0,
   //     totalDownlineViews: record.totalDownlineViews ?? 0,
   //     getDirectPoint: record.getDirectPoint ?? 0,
-  //     getTotalPoint: record.getTotalPoint ?? 0,
+  //     getDownlinePoint: record.getDownlinePoint ?? 0,
   //     updatedAt: record.updatedAt,
   //     createdAt: record.createdAt
   //   }));
@@ -438,6 +458,23 @@ export class ReferralStructureManager {
       }
       
       if (action === 'add') {
+        const existingStructure = await this.getReferralStructure(user.id, master.id);
+
+        if (existingStructure) {
+          console.log(`사용자 ${user.username}의 추천인 구조가 이미 존재합니다. 중복 추가를 건너뜁니다.`);
+
+          return {
+            success: true,
+            userId: user.id,
+            username: user.username,
+            action: 'add',
+            masterId: master.id,
+            masterUsername: master.username,
+            updatedUplines: 0,
+            timestamp: new Date().toISOString()
+          };
+        }
+
         // 사용자 추가
         const structureData = await this.createReferralStructure({
           ...user,
@@ -516,8 +553,8 @@ export class ReferralStructureManager {
         const updatedUplines = await this.updateDownlineMemberCount(
           uplineIds, 
           master.id, 
-          -structureData.downlineMemberCount,  // 하위 회원 수 감소
-          -structureData.totalDownlineViews,   // 시청 건수 감소
+          -1,  // 하위 회원은 상위 추천인으로 승격되므로 삭제 대상 본인만 차감
+          -structureData.directViews,   // 승격되는 하위 회원의 시청 실적은 상위라인에 유지
           // -structureData.totalDownlinePayments // 결제 금액 감소
         );
 
@@ -530,7 +567,13 @@ export class ReferralStructureManager {
           
           // 상위 추천인 경로에서 삭제할 사용자 제거 및 대체
           // await this.removeUserFromUplineChain(userId, master.username, directReferrerId);
-          await this.removeUserFromUplineChain(userId, master.id);
+          const chainUpdate = await this.removeUserFromUplineChain(userId, master.id);
+
+          for (const child of chainUpdate.directChildren) {
+            await this.addUserToDirectDownlines(directReferrerId, child.userId, child.username, master.id);
+          }
+
+          console.log(`[DEBUG] delete Updated descendant chains: ${chainUpdate.updatedRows}, promoted direct children: ${chainUpdate.directChildren.length}`);
         }
       
         // 사용자 삭제

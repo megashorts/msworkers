@@ -3,6 +3,9 @@
 import { Env } from '../../shared/types';
 import { saveLogDirectly } from '../../shared/log-client';
 import { collectAndProcessCommissions } from './collector';
+import { isAuthorizedWorkerRequest, unauthorizedWorkerResponse, workerAuthHeaders } from '../../shared/utils';
+import { drizzle } from 'drizzle-orm/d1';
+import { sql } from 'drizzle-orm';
 import { 
   ReadMessage, 
   WriteMessage, 
@@ -102,11 +105,16 @@ export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const executionId = nanoid(8);
     const url = new URL(request.url);
+    const origin = request.headers.get('Origin') || 'https://megashorts.com';
 
     const dateFromUrl = url.searchParams.get('date');
 
     try {
       if (request.method === 'POST') {
+        if (!isAuthorizedWorkerRequest(request, env)) {
+          return unauthorizedWorkerResponse(origin);
+        }
+
         const body = await request.json() as any;
         const { lastId, mode, date } = body;
 
@@ -160,8 +168,35 @@ export default {
       }
 
       if (request.method === 'GET') {
+        if (url.pathname.endsWith('/summary')) {
+          if (!isAuthorizedWorkerRequest(request, env)) {
+            return unauthorizedWorkerResponse(origin);
+          }
+
+          const date = url.searchParams.get('date');
+          const scope = url.searchParams.get('scope') || 'admin';
+          const userId = url.searchParams.get('userId');
+
+          if (!date) {
+            return new Response(JSON.stringify({ success: false, error: 'date is required' }), {
+              status: 400,
+              headers: { 'Content-Type': 'application/json' }
+            });
+          }
+
+          const result = await readCommissionSummary(env, date, scope, userId || undefined);
+
+          return new Response(JSON.stringify({ success: true, data: result }), {
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
+
         // GET 요청도 첫 번째 배치로 처리
         if (dateFromUrl) {
+          if (!isAuthorizedWorkerRequest(request, env)) {
+            return unauthorizedWorkerResponse(origin);
+          }
+
           console.log(`[${executionId}] GET 요청으로 Commission 처리 시작: ${dateFromUrl}`);
           
           const result = await collectAndProcessCommissions(dateFromUrl, env); // lastId 없이
@@ -222,6 +257,86 @@ export default {
   }
 };
 
+async function readCommissionSummary(env: Env, date: string, scope: string, userId?: string) {
+  const r2Key = `commission-summaries/weekly/${date}.json`;
+  const object = await env.POINTS_BUCKET.get(r2Key);
+
+  if (object) {
+    const payload = await object.json<any>();
+    return filterCommissionSummary(payload.summary || payload, scope, userId, 'r2');
+  }
+
+  const db = drizzle(env.DB);
+  const rows = await db.all(sql`
+    SELECT commission_data
+    FROM cf_stats
+    WHERE period = 'weekly' AND date = ${date}
+    LIMIT 1
+  `) as Array<{ commission_data: string }>;
+  const row = rows[0];
+
+  if (row?.commission_data) {
+    return filterCommissionSummary(JSON.parse(row.commission_data), scope, userId, 'd1_cf_stats');
+  }
+
+  const batchRows = await db.all<any>(sql`
+    SELECT
+      user_id,
+      master_id,
+      commission_type,
+      post_id,
+      SUM(COALESCE(point_by_coin, 0)) AS point_by_coin,
+      SUM(COALESCE(point_by_subscription, 0)) AS point_by_subscription,
+      SUM(COALESCE(view_count_coin, 0)) AS view_count_coin,
+      SUM(COALESCE(view_count_subscription, 0)) AS view_count_subscription
+    FROM commission_batch
+    WHERE date = ${date}
+      ${userId ? sql`AND (user_id = ${userId} OR master_id = ${userId})` : sql``}
+    GROUP BY user_id, master_id, commission_type, post_id
+  `);
+
+  return {
+    source: 'd1_commission_batch',
+    date,
+    scope,
+    userId,
+    rows: batchRows,
+    totalPoints: batchRows.reduce((sum: number, row: any) => sum + Number(row.point_by_coin || 0) + Number(row.point_by_subscription || 0), 0),
+    totalViews: batchRows.reduce((sum: number, row: any) => sum + Number(row.view_count_coin || 0) + Number(row.view_count_subscription || 0), 0)
+  };
+}
+
+function filterCommissionSummary(summary: any, scope: string, userId: string | undefined, source: string) {
+  if (!userId || scope === 'admin') {
+    return { source, ...summary };
+  }
+
+  if (scope === 'agency') {
+    return {
+      source,
+      period: summary.period,
+      pointSettings: summary.pointSettings,
+      teamSummary: summary.teamSummaries?.[userId] || null,
+      grandTotal: summary.teamSummaries?.[userId]?.teamTotal || 0
+    };
+  }
+
+  const uploader = summary.postAnalytics?.topUploaders?.find((item: any) => item.uploaderId === userId);
+
+  return {
+    source,
+    period: summary.period,
+    creator: uploader || null,
+    individualCreators: summary.individualCreators,
+    postAnalytics: {
+      totalPosts: summary.postAnalytics?.totalPosts || 0,
+      totalPostPoints: summary.postAnalytics?.totalPostPoints || 0,
+      totalPostViews: summary.postAnalytics?.totalPostViews || 0,
+      topPerformingPosts: (summary.postAnalytics?.topPerformingPosts || []).filter((post: any) => post.uploaderId === userId)
+    }
+  };
+}
+
 /**
  * COLLECT 메시지 처리
  */
@@ -273,7 +388,8 @@ async function callNextWorker(env: Env, executionId: string, date: string): Prom
         method: 'GET',
         headers: {
           'User-Agent': 'Commission-Worker',
-          'X-Triggered-By': executionId
+          'X-Triggered-By': executionId,
+          ...workerAuthHeaders(env)
         }
       });
 
